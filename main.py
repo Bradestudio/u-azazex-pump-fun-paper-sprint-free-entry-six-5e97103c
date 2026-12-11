@@ -13,10 +13,12 @@ Entry (checked on every batch, only for coins with an event in this
 batch): real quote reserves 0.3-40 SOL, current price at most 1.10x the
 create price, at least 3 buys from at least 2 distinct buyers with net
 inflow of at least 0.1 SOL over the last 30 slots and accelerating (the
-newer half of the window brought in at least as much as the older half),
-the creator has never sold, and no more than 15 distinct buyers over the
-coin's lifetime. First buy 0.08 SOL (capped at 1% of real reserves per batch by the
-harness), then scale-in buys of 0.04 SOL while inflow continues and the
+newer half of the window brought in at least as much as the older half
+and actually brought money in), the last trade price still within 5% of
+the window high, the creator has never sold, and no more than 15 distinct
+buyers over the coin's lifetime. First buy 0.08 SOL (capped at 1% of real
+reserves per batch by the harness), then scale-in buys of 0.04 SOL while
+net inflow over the last 30 slots stays at or above 0.05 SOL and the
 price stays at or below 1.15x, up to 0.24 SOL per coin, never adding below
 the price of the last add. At most 2 entries per mint, with a 150-slot
 cooldown after an exit. Buy slippage 1500 bps.
@@ -80,6 +82,7 @@ ENTRY_MIN_BUYS = 3
 ENTRY_MIN_BUYERS = 2
 ENTRY_MAX_BUYERS = 15
 ENTRY_MIN_INFLOW = 100_000_000    # 0.1 SOL net inflow
+ADD_MIN_INFLOW = 50_000_000      # 0.05 SOL net inflow over ENTRY_WINDOW to scale in
 MAX_ENTRIES_PER_MINT = 2
 EXIT_COOLDOWN = 150               # slots after an exit before re-entry
 
@@ -199,7 +202,8 @@ def window_stats(tape, slot):
 
     Returns (buys, distinct buyers, net inflow, newer-half net inflow,
     older-half net inflow, a sell of at least BIG_SELL in the last
-    FLOW_WINDOW slots was seen). All amounts in lamports.
+    FLOW_WINDOW slots was seen, last trade price (num, den), highest
+    trade price in the window (num, den)). All amounts in lamports.
     """
     lo = slot - ENTRY_WINDOW
     mid = slot - ENTRY_HALF
@@ -210,9 +214,18 @@ def window_stats(tape, slot):
     inflow_new = 0
     inflow_old = 0
     big_sell = False
-    for (ts, is_buy, sol, user) in tape.trades:
+    last_num = 0
+    last_den = 0
+    high_num = 0
+    high_den = 0
+    for (ts, is_buy, sol, user, p_num, p_den) in tape.trades:
         if ts <= lo:
             continue
+        if p_den > 0 and (high_den == 0 or p_num * high_den > high_num * p_den):
+            high_num = p_num
+            high_den = p_den
+        last_num = p_num
+        last_den = p_den
         if is_buy:
             buys += 1
             buyers[user] = True
@@ -229,7 +242,7 @@ def window_stats(tape, slot):
                 inflow_old -= sol
             if ts > flow_lo and sol >= BIG_SELL:
                 big_sell = True
-    return buys, len(buyers), inflow, inflow_new, inflow_old, big_sell
+    return buys, len(buyers), inflow, inflow_new, inflow_old, big_sell, last_num, last_den, high_num, high_den
 
 
 def apply_events(book, state, batch):
@@ -265,7 +278,16 @@ def apply_events(book, state, batch):
             creator = e.get("creator")
             if isinstance(creator, str) and tape.creator is None:
                 tape.creator = creator
-            tape.trades.append((ts, is_buy, sol, user))
+            tape.trades.append(
+                (
+                    ts,
+                    is_buy,
+                    sol,
+                    user,
+                    int(e.get("virtual_quote_reserves", "0") or "0"),
+                    int(e.get("virtual_token_reserves", "0") or "0"),
+                )
+            )
             if is_buy and user:
                 tape.buyers[user] = True
             if not is_buy and user and tape.creator is not None and user == tape.creator:
@@ -413,7 +435,7 @@ def decide_exits(book, state, orders, pending_sell, free, tx):
         else:
             tape = book.tapes.get(mint)
             if tape is not None:
-                _b, _n, _inf, inflow_new, _o, big_sell = window_stats(tape, slot)
+                _b, _n, _inf, inflow_new, _o, big_sell, _ln, _ld, _hn, _hd = window_stats(tape, slot)
                 if inflow_new < -FLOW_REVERSAL or big_sell:
                     action = "all"
             if action is None and slot - pos.opened >= MAX_HOLD:
@@ -469,7 +491,7 @@ def decide_entries(book, state, orders, pending_buy, free, tx, traded):
         vt = curve.virtual_token_reserves
         if vt <= 0:
             continue
-        buys, buyers, inflow, inflow_new, inflow_old, _big = window_stats(tape, slot)
+        buys, buyers, inflow, inflow_new, inflow_old, _big, last_num, last_den, high_num, high_den = window_stats(tape, slot)
         # Lifetime buyer cap: the tape accumulates every buyer since
         # create; a window-only count lets a bundled launch keep
         # qualifying batch after batch as early buyers age out.
@@ -477,7 +499,9 @@ def decide_entries(book, state, orders, pending_buy, free, tx, traded):
             continue
         if buys < ENTRY_MIN_BUYS or buyers < ENTRY_MIN_BUYERS:
             continue
-        if inflow < ENTRY_MIN_INFLOW or inflow_new < inflow_old:
+        # Accelerating inflow, and the newer half must actually bring
+        # money in (not just be less negative than the older half).
+        if inflow < ENTRY_MIN_INFLOW or inflow_new <= 0 or inflow_new < inflow_old:
             continue
         if pos is None:
             if tape.entries >= MAX_ENTRIES_PER_MINT:
@@ -489,6 +513,15 @@ def decide_entries(book, state, orders, pending_buy, free, tx, traded):
                 continue
             if vq * tape.p0_den * 10 > vt * tape.p0_num * 11:
                 continue
+            # Near the window high: do not buy a coin whose price already
+            # retraced more than 5% from its burst high in the window
+            # (last/high >= 19/20, compared by cross-multiplication).
+            if (
+                last_den <= 0
+                or high_den <= 0
+                or last_num * high_den * 20 < high_num * last_den * 19
+            ):
+                continue
             if committed + new_slots >= max_positions:
                 continue
             amount = min(FIRST_BUY, state.max_buy_lamports(mint))
@@ -497,6 +530,9 @@ def decide_entries(book, state, orders, pending_buy, free, tx, traded):
             kind = "buy_first"
         else:
             if pos.invested >= MAX_INVESTED_PER_COIN:
+                continue
+            # Scale in only while fresh money is still flowing in.
+            if inflow < ADD_MIN_INFLOW:
                 continue
             if vq * tape.p0_den * 20 > vt * tape.p0_num * 23:
                 continue
