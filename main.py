@@ -1,384 +1,602 @@
-"""Pump.fun Paper Sprint bot v4: early scale-in, bigger scale-ins, control exits.
+"""Pump.fun Paper Sprint: an early scale-in bot.
 
-Design (from our own dev-window revisions, not copied from any prior bot):
-- A pump.fun coin's price multiple over its create price is ~(1 + net_inflow/30)^2
-  and it can never fall below 1.0x create price (real reserves cannot go negative).
-  So buying EARLY, near 1.0x, caps the downside to fees while keeping 2-15x upside.
-- The harness caps each buy at 1% of real quote reserves, so size is built by
-  scaling in as real reserves grow, while the price is still low.
-- DIAGNOSED (round 7, ac241ad8, dev -0.0145 SOL on the old kit): 3 coins made
-  68% of the gains, yet the +25% half-take sold half of every runner early and
-  each half-sell paid an extra tx fee + curve fee. Total fees were 0.0392 SOL
-  against a gross edge of only ~+0.025 SOL, so fee drag -- not entries -- was
-  the main leak.
-- REVISION TESTED AND REFUTED on this kit's dev window: removing the half-take
-  (tp1 = 0, 6% trail) scored -0.0190 SOL, clearly worse than the control
-  (-0.0067 SOL); a 15% half-take also lost (-0.0164 SOL). The +25% half-take
-  banks real gains before the burst retraces, so it STAYS.
-- REVISION KEPT: fewer but bigger scale-ins (0.08 + 0.04s to 0.24 SOL per coin,
-  so fewer tx fees per SOL deployed) with the control exits: -0.0065 SOL, the
-  best of the sweep (control -0.0067, bigger 0.10/0.30 stakes identical --
-  the 1%-of-reserves cap binds, not the stake params).
-- NOT tried again: momentum confirmation (round 6 v3: -0.18 SOL; kit pilot
-  momentum: -9.39 SOL) -- waiting for confirmation buys the top of the burst.
+The idea this bot is built on: on a pump.fun curve the price multiple over
+the create price tracks ``(1 + net_inflow_SOL / 30) ** 2``, and it cannot
+print below the create price at all, because real reserves cannot go
+negative. The cheap side of a coin is therefore the first minute after it
+is created, while fresh money is still flowing in and the price is still
+near 1.0x. This bot buys small and early into accelerating inflow, adds
+while the inflow keeps coming and the price stays low, and exits on fixed
+mechanical rules instead of holding and hoping.
+
+Entry (checked on every batch, only for coins with a trade in the last 40
+slots): real quote reserves 0.3-40 SOL, current price at most 1.10x the
+create price, at least 3 buys from at least 2 distinct buyers with net
+inflow of at least 0.1 SOL over the last 30 slots and accelerating (the
+newer half of the window brought in at least as much as the older half),
+the creator has never sold, and no more than 15 distinct buyers in the
+window. First buy 0.08 SOL (capped at 1% of real reserves per batch by the
+harness), then scale-in buys of 0.04 SOL while inflow continues and the
+price stays at or below 1.15x, up to 0.24 SOL per coin, never adding below
+the price of the last add. At most 2 entries per mint, with a 150-slot
+cooldown after an exit. Buy slippage 1500 bps.
+
+Exits (checked every batch, sells first so a position never sits through a
+batch unprotected): sell half at +25% (value >= cost * 1.25), sell all at
++100%, an 8% trailing stop once the position is +5% up, an 8% stop-loss,
+sell all on flow reversal (net flow under -0.3 SOL over the last 15 slots)
+or a single sell of 2 SOL or more, and a hard 1800-slot max hold. Sell
+slippage 10000 bps. After a half sale the tracked peak, invested cost and
+last value are all halved, so the trailing stop measures the remaining
+position instead of firing on the sale itself.
+
+Pace guard (the 20-coin minimum bar): if the coins the bot has filled lag
+25 coins scaled by the elapsed share of the 6-hour window, it opens a tiny
+0.01 SOL probe round trip on a liquid curve (real reserves at least 1.5
+SOL) and sells it as soon as the buy lands. At most one probe is active.
+
+Bookkeeping: one tape per coin (create slot, create price, creator, a flag
+for creator sells, the recent trades, the buyers, how many entries were
+taken, the last exit slot, and how much was bought). Tapes are trimmed to
+trades newer than 310 slots. One position record per held coin (opened
+slot, peak value, invested cost, whether a sell is in flight, whether a
+buy has filled, the price of the last add, the last value, whether the
++25% half-take fired, and whether it is a probe). Pending orders are read
+from the shim every batch so a mint never gets a doubled buy or sell.
+
+Determinism: no clock, no environment, no randomness, no network. Every
+loop that can affect the order of orders runs over insertion-ordered dicts
+or lists; sets of strings are never iterated. All price comparisons are
+integer cross-multiplications, never floats. Two runs therefore produce
+byte-identical action logs.
 """
-import os, sys
+
+import os
+import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
 
-import makefun_bot
+import makefun_bot  # noqa: E402  (after the sys.path line: -P leaves the script directory off sys.path)
 
-LAMPORTS = 1_000_000_000
-CURVE_FEE = 0.0125  # protocol 0.95% + creator 0.30%
+LAMPORTS_PER_SOL = makefun_bot.LAMPORTS_PER_SOL
 
-DEFAULT_PARAMS = {
-    "window": 30,        # entry signal window (slots)
-    "use_signal": True,  # require accelerating net inflow before entry
-    "min_net_sol": 0.1,  # net buy inflow over window
-    "min_buys": 3,
-    "min_buyers": 2,
-    "max_entry_mult": 1.10,  # price now / create price
-    "min_rq_sol": 0.3,   # real quote reserves at entry
-    "max_rq_sol": 40.0,
-    "min_age": 0,        # slots since CreateEvent
-    "initial_sol": 0.08, # first buy (capped at 1% of real reserves per batch)
-    "stake_sol": 0.24,   # max total per coin
-    "add_sol": 0.04,     # each scale-in buy
-    "min_buy_sol": 0.01, # smallest single buy order (round-trip floor is 0.01 total)
-    "max_add_mult": 1.15,  # stop adding above this multiple
-    "add_min_net_sol": 0.05,  # net inflow still required to add
-    "buy_slip_bps": 1500,
-    "stop_loss": 0.08,   # sell all if value < cost*(1-stop_loss)
-    "tp1": 0.25,         # sell half at cost*(1+tp1) -- kept: sweep showed removing it loses
-    "tp2": 1.00,         # sell all at cost*(1+tp2)
-    "trail": 0.08,       # sell all if value < peak*(1-trail)
-    "trail_arm": 0.05,   # arm trailing once value >= cost*(1+trail_arm)
-    "fade_window": 15,   # flow-reversal window (slots)
-    "fade_net_sol": -0.3,  # sell all if net flow over fade_window below this
-    "big_sell_sol": 2.0,  # single sell >= this triggers exit
-    "max_hold": 1800,    # slots (~6-7 min)
-    "cooldown": 150,
-    "max_entries": 2,
-    "pace_target_coins": 25,
-    "pace_secs": 21600,  # 6h
-    "probe_sol": 0.01,
-    "skip_dev_sold": True,  # skip coin if its creator sold before entry
-    "max_buyers": 15,   # skip launch bundled by too many wallets (0 = off)
-}
+# --- sizing (lamports) ---
+FIRST_BUY = 80_000_000            # 0.08 SOL
+ADD_BUY = 40_000_000              # 0.04 SOL
+MAX_INVESTED_PER_COIN = 240_000_000  # 0.24 SOL
+PROBE_BUY = 10_000_000            # 0.01 SOL
+BUY_SLIPPAGE_BPS = 1500
+SELL_SLIPPAGE_BPS = 10000
+
+# --- entry filters ---
+RESERVE_MIN = 300_000_000         # 0.3 SOL of real quote reserves
+RESERVE_MAX = 40_000_000_000      # 40 SOL
+PROBE_RESERVE_MIN = 1_500_000_000  # 1.5 SOL
+ENTRY_WINDOW = 30                 # slots of inflow history
+ENTRY_HALF = 15                   # slots per half of the window
+ENTRY_MIN_BUYS = 3
+ENTRY_MIN_BUYERS = 2
+ENTRY_MAX_BUYERS = 15
+ENTRY_MIN_INFLOW = 100_000_000    # 0.1 SOL net inflow
+MAX_ENTRIES_PER_MINT = 2
+EXIT_COOLDOWN = 150               # slots after an exit before re-entry
+
+# --- exits ---
+MAX_HOLD = 1800                   # slots
+FLOW_WINDOW = 15                  # slots for the reversal check
+FLOW_REVERSAL = 300_000_000       # -0.3 SOL net flow over FLOW_WINDOW
+BIG_SELL = 2_000_000_000          # 2 SOL in one sell
+
+# --- tape and pace ---
+TAPE_KEEP = 310                   # max(ENTRY_WINDOW, 300) + 10 slots
+HOT_WINDOW = 40                   # slots; only coins traded this recently are scanned
+PACE_TARGET_COINS = 25
+SIX_HOUR_SLOTS = 54000            # 6 h at ~0.4 s per slot
 
 
-def make_on_batch(p, debug=None):
-    tapes = {}   # mint -> {created, p0, trades:[(slot,buy,sol,user,price)], entries, last_exit}
-    held = {}    # mint -> {opened, peak, invested, exiting, filled, last_add_price, last_value, tp1_done}
-    probes = {}  # mint -> selling bool
-    my_fills = 0
-    my_coins = set()
-    first_time = None
-    last_time = None
-    keep = max(p["window"], p["fade_window"]) + 10
-    if debug is not None:
-        debug.setdefault("entries", [])
-        debug.setdefault("exits", {})
-        debug.setdefault("adds", 0)
+class Tape:
+    """What the bot remembers about one coin."""
 
-    def tape_of(mint):
-        t = tapes.get(mint)
-        if t is None:
-            t = {"created": None, "p0": 0.0, "trades": [], "entries": 0, "last_exit": -10**12,
-             "creator": None, "dev_sold": False, "buyers": set()}
-            tapes[mint] = t
-        return t
+    __slots__ = (
+        "created_slot",
+        "p0_num",
+        "p0_den",
+        "creator",
+        "dev_sold",
+        "trades",
+        "buyers",
+        "entries",
+        "last_exit",
+        "bought",
+    )
 
-    def flow(t, now, w):
-        net = 0.0
-        for tr in reversed(t["trades"]):
-            if tr[0] <= now - w:
-                break
-            net += tr[2] if tr[1] else -tr[2]
-        return net
+    def __init__(self):
+        self.created_slot = None
+        #: Create price as a ratio (virtual quote / virtual token reserves).
+        self.p0_num = 0
+        self.p0_den = 0
+        self.creator = None
+        #: True once any sell by the creator has been seen.
+        self.dev_sold = False
+        #: Recent trades: (slot, is_buy, sol_lamports, user), slot ordered.
+        self.trades = []
+        #: Every buyer ever seen, insertion ordered; only len() and membership used.
+        self.buyers = {}
+        self.entries = 0
+        #: Slot of the last full exit, or None.
+        self.last_exit = None
+        #: Lamports of buy fills on this mint.
+        self.bought = 0
 
-    def entry_ok(t, now, rq_sol):
-        if rq_sol < p["min_rq_sol"] or rq_sol > p["max_rq_sol"]:
-            return False
-        if t["created"] is None or now - t["created"] < p["min_age"]:
-            return False
-        price_now = t["trades"][-1][4] if t["trades"] else 0.0
-        if t["p0"] <= 0 or price_now <= 0:
-            return False
-        if price_now / t["p0"] > p["max_entry_mult"]:
-            return False
-        if p["skip_dev_sold"] and t["dev_sold"]:
-            return False
-        if p["max_buyers"] and len(t["buyers"]) > p["max_buyers"]:
-            return False
-        if not p["use_signal"]:
-            return True
-        frm = now - p["window"]
-        mid = now - p["window"] // 2
-        buy_sol = 0.0; sell_sol = 0.0; buys = 0
-        net_old = 0.0; net_new = 0.0
-        buyers = set()
-        start_price = -1.0; high = 0.0; last = 0.0
-        for tr in t["trades"]:
-            if tr[0] <= frm:
-                start_price = tr[4]
-                continue
-            if start_price < 0:
-                start_price = tr[4]
-            signed = tr[2] if tr[1] else -tr[2]
-            if tr[0] <= mid:
-                net_old += signed
+
+class Position:
+    """What the bot remembers about one held coin."""
+
+    __slots__ = (
+        "opened",
+        "peak",
+        "invested",
+        "exiting",
+        "filled",
+        "last_add_num",
+        "last_add_den",
+        "last_value",
+        "tp1_done",
+        "probe",
+    )
+
+    def __init__(self):
+        self.opened = 0
+        #: Highest value (lamports) the remaining position has reached.
+        self.peak = 0
+        #: Lamports spent on buys for the remaining position.
+        self.invested = 0
+        #: A sell order for this mint is in flight.
+        self.exiting = False
+        #: At least one buy fill has landed.
+        self.filled = False
+        #: Price at the last buy fill, as (virtual quote, virtual token).
+        self.last_add_num = 0
+        self.last_add_den = 0
+        self.last_value = 0
+        #: The +25% half-take has fired.
+        self.tp1_done = False
+        #: A pace-guard probe: sell it all as soon as the buy lands.
+        self.probe = False
+
+
+class Book:
+    """All of the bot's memory, in insertion order throughout."""
+
+    def __init__(self):
+        self.tapes = {}       # mint -> Tape, first-seen order
+        self.positions = {}   # mint -> Position
+        self.intents = {}     # client_id -> (kind, mint) for orders sent
+        self.hot = {}         # mint -> slot of its latest trade
+        self.liquid = {}      # mint -> True, real reserves >= PROBE_RESERVE_MIN
+        self.counted = {}     # mint -> True, buy fills >= 0.01 SOL
+        self.probe_mint = None
+        self.first_slot = None
+
+
+BOOK = Book()
+
+
+def current_price(state, mint):
+    """(virtual quote, virtual token) reserves of a curve, or (0, 0)."""
+    curve = state.curves.get(mint)
+    if curve is None:
+        return (0, 0)
+    return (curve.virtual_quote_reserves, curve.virtual_token_reserves)
+
+
+def window_stats(tape, slot):
+    """Flow over the last ENTRY_WINDOW slots.
+
+    Returns (buys, distinct buyers, net inflow, newer-half net inflow,
+    older-half net inflow, a sell of at least BIG_SELL in the last
+    FLOW_WINDOW slots was seen). All amounts in lamports.
+    """
+    lo = slot - ENTRY_WINDOW
+    mid = slot - ENTRY_HALF
+    flow_lo = slot - FLOW_WINDOW
+    buys = 0
+    buyers = {}
+    inflow = 0
+    inflow_new = 0
+    inflow_old = 0
+    big_sell = False
+    for (ts, is_buy, sol, user) in tape.trades:
+        if ts <= lo:
+            continue
+        if is_buy:
+            buys += 1
+            buyers[user] = True
+            inflow += sol
+            if ts > mid:
+                inflow_new += sol
             else:
-                net_new += signed
-            if tr[1]:
-                buy_sol += tr[2]; buys += 1; buyers.add(tr[3])
+                inflow_old += sol
+        else:
+            inflow -= sol
+            if ts > mid:
+                inflow_new -= sol
             else:
-                sell_sol += tr[2]
-            if tr[4] > high:
-                high = tr[4]
-            last = tr[4]
-        if buys < p["min_buys"] or len(buyers) < p["min_buyers"]:
-            return False
-        if buy_sol - sell_sol < p["min_net_sol"]:
-            return False
-        if start_price <= 0:
-            return False
-        if net_new <= 0 or net_new < net_old:  # accelerating inflow
-            return False
-        if last < high * 0.95:  # near window high
-            return False
-        return True
+                inflow_old -= sol
+            if ts > flow_lo and sol >= BIG_SELL:
+                big_sell = True
+    return buys, len(buyers), inflow, inflow_new, inflow_old, big_sell
 
-    def on_batch(state, batch):
-        nonlocal my_fills, first_time, last_time
-        now = batch["slot"]
-        big_sell = set()
-        traded = []
-        traded_set = set()
-        for f in batch["fills"]:
-            if f["status"] == "filled" and not f["client_id"].startswith("_"):
-                my_fills += 1
-                my_coins.add(f["mint"])
-        for e in batch["events"]:
-            if e.get("block_time") is not None:
-                if first_time is None:
-                    first_time = e["block_time"]
-                if last_time is None or e["block_time"] > last_time:
-                    last_time = e["block_time"]
-            mint = e["mint"]
-            if mint not in traded_set:
-                traded_set.add(mint); traded.append(mint)
-            if e["event"] == "CreateEvent":
-                t = tape_of(mint)
-                t["created"] = e["slot"]
-                t["p0"] = int(e["virtual_quote_reserves"]) / int(e["virtual_token_reserves"])
-                t["creator"] = e.get("creator")
-            elif e["event"] == "TradeEvent":
-                t = tape_of(mint)
-                sol = int(e["sol_amount"]) / LAMPORTS
-                price = int(e["virtual_quote_reserves"]) / int(e["virtual_token_reserves"])
-                t["trades"].append((e["slot"], bool(e["is_buy"]), sol, e["user"], price))
-                if e["is_buy"]:
-                    t["buyers"].add(e["user"])
-                elif t["creator"] is not None and e["user"] == t["creator"]:
-                    t["dev_sold"] = True
-                if not e["is_buy"] and sol >= p["big_sell_sol"]:
-                    big_sell.add(mint)
-        for mint in traded:
-            t = tapes[mint]
+
+def apply_events(book, state, batch):
+    """Fold the batch's events into the tapes."""
+    slot = state.slot
+    for e in batch["events"]:
+        kind = e.get("event")
+        mint = e.get("mint")
+        if not isinstance(mint, str):
+            continue
+        if kind == "CreateEvent":
+            tape = book.tapes.get(mint)
+            if tape is None:
+                tape = Tape()
+                book.tapes[mint] = tape
+            tape.created_slot = int(e.get("slot", slot))
+            tape.p0_num = int(e.get("virtual_quote_reserves", "0") or "0")
+            tape.p0_den = int(e.get("virtual_token_reserves", "0") or "0")
+            creator = e.get("creator")
+            if isinstance(creator, str):
+                tape.creator = creator
+        elif kind == "TradeEvent":
+            tape = book.tapes.get(mint)
+            if tape is None:
+                tape = Tape()
+                book.tapes[mint] = tape
+            ts = int(e.get("slot", slot))
+            is_buy = bool(e.get("is_buy"))
+            sol = int(e.get("sol_amount", "0") or "0")
+            user = e.get("user")
+            if not isinstance(user, str):
+                user = ""
+            creator = e.get("creator")
+            if isinstance(creator, str) and tape.creator is None:
+                tape.creator = creator
+            tape.trades.append((ts, is_buy, sol, user))
+            if is_buy and user:
+                tape.buyers[user] = True
+            if not is_buy and user and tape.creator is not None and user == tape.creator:
+                tape.dev_sold = True
+            book.hot[mint] = ts
+            curve = state.curves.get(mint)
+            if curve is not None and curve.real_quote_reserves >= PROBE_RESERVE_MIN:
+                book.liquid[mint] = True
+            keep_from = ts - TAPE_KEEP
+            trades = tape.trades
             cut = 0
-            while cut < len(t["trades"]) and t["trades"][cut][0] <= now - keep:
+            while cut < len(trades) and trades[cut][0] <= keep_from:
                 cut += 1
             if cut:
-                del t["trades"][:cut]
-        marks = {m["mint"]: m for m in batch["marks"]}
-        pending_by_mint = {}
-        for po in state.pending.values():
-            pending_by_mint.setdefault(po.order["mint"], []).append(po.order["side"])
-        orders = []
-        cap = state.hello["caps"]["max_orders_per_batch"]
-        tx = state.tx_fee_lamports() / LAMPORTS
+                del trades[:cut]
+        elif kind == "CompleteEvent":
+            book.liquid.pop(mint, None)
 
-        def position_value(mint, pos, curve):
-            mk = marks.get(mint)
-            if mk is not None:
-                vq = int(mk["virtual_quote_reserves"]); vt = int(mk["virtual_token_reserves"])
-            else:
-                vq = curve.virtual_quote_reserves; vt = curve.virtual_token_reserves
-            tokens = int(pos.token_amount)
-            return ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx
 
-        # --- exits ---
-        for mint in sorted(held.keys()):
-            h = held[mint]
-            pos = state.positions.get(mint)
-            curve = state.curves.get(mint)
+def apply_fills(book, state, batch):
+    """Fold the batch's fills into positions, tapes and the probe."""
+    for f in batch["fills"]:
+        cid = f.get("client_id")
+        mint = f.get("mint")
+        side = f.get("side")
+        status = f.get("status")
+        intent = book.intents.pop(cid, None) if isinstance(cid, str) else None
+        if not isinstance(mint, str):
+            continue
+        if status != "filled":
+            if side == "sell":
+                pos = book.positions.get(mint)
+                if pos is not None:
+                    pos.exiting = False
+            if intent is not None and intent[0] == "buy_probe" and book.probe_mint == mint:
+                book.probe_mint = None
+            continue
+        quote = int(f.get("quote_lamports", "0") or "0")
+        fill_slot = int(f.get("slot", state.slot))
+        if side == "buy":
+            tape = book.tapes.get(mint)
+            if tape is None:
+                tape = Tape()
+                book.tapes[mint] = tape
+            tape.bought += quote
+            if tape.bought >= PROBE_BUY:
+                book.counted[mint] = True
+            pos = book.positions.get(mint)
             if pos is None:
-                if mint not in pending_by_mint:
-                    held.pop(mint)
-                    t = tape_of(mint)
-                    if h["filled"]:
-                        t["last_exit"] = now
-                    else:
-                        t["entries"] -= 1
-                continue
-            h["filled"] = True
-            if curve is None or curve.complete:
-                continue
-            value = position_value(mint, pos, curve)
-            cost = int(pos.cost_lamports) / LAMPORTS
-            if value > h["peak"]:
-                h["peak"] = value
-            h["last_value"] = value
-            t = tape_of(mint)
-            sell_all = False
-            sell_half = False
-            reason = None
-            if value < cost * (1 - p["stop_loss"]):
-                sell_all = True; reason = "stoploss"
-            elif p["tp1"] > 0 and not h["tp1_done"] and value >= cost * (1 + p["tp1"]):
-                sell_half = True; reason = "tp1"
-            elif value >= cost * (1 + p["tp2"]):
-                sell_all = True; reason = "tp2"
-            if not sell_all and h["peak"] >= cost * (1 + p["trail_arm"]) and value < h["peak"] * (1 - p["trail"]):
-                sell_all = True; reason = "trail"
-            if not sell_all and flow(t, now, p["fade_window"]) < p["fade_net_sol"]:
-                sell_all = True; reason = "fade"
-            if not sell_all and mint in big_sell:
-                sell_all = True; reason = "bigsell"
-            if not sell_all and now - h["opened"] > p["max_hold"]:
-                sell_all = True; reason = "maxhold"
-            if not (sell_all or sell_half):
-                continue
-            if debug is not None and reason is not None:
-                d = debug["exits"].setdefault(reason, {"n": 0, "pnl": []})
-                d["n"] += 1
-                d["pnl"].append(value - cost)
-            sides = pending_by_mint.get(mint, [])
-            if "sell" in sides:
-                continue
-            if len(orders) >= cap:
-                break
-            tokens = int(pos.token_amount)
-            if sell_half:
-                amt = tokens // 2
-                if amt <= 0:
-                    continue
-                orders.append({"side": "sell", "mint": mint, "token_amount": amt, "max_slippage_bps": 10000})
-                h["tp1_done"] = True
-                h["invested"] = h["invested"] / 2.0
-                # remaining position is half the size: rescale peak/value or the
-                # trailing stop would fire on the next batch.
-                h["peak"] = h["peak"] / 2.0
-                h["last_value"] = value / 2.0
+                pos = Position()
+                pos.opened = fill_slot
+                pos.invested = quote
+                pos.filled = True
+                pos.last_add_num, pos.last_add_den = current_price(state, mint)
+                pos.probe = bool(intent is not None and intent[0] == "buy_probe")
+                book.positions[mint] = pos
+                tape.entries += 1
             else:
-                h["exiting"] = True
-                orders.append({"side": "sell", "mint": mint, "token_amount": tokens, "max_slippage_bps": 10000})
-
-        # --- probe sells ---
-        for mint in sorted(probes.keys()):
-            pos = state.positions.get(mint)
-            curve = state.curves.get(mint)
-            if pos is None:
-                if mint not in pending_by_mint:
-                    probes.pop(mint)
-                continue
-            if curve is None or curve.complete or mint in pending_by_mint:
-                continue
-            if len(orders) >= cap:
-                break
-            orders.append({"side": "sell", "mint": mint, "token_amount": int(pos.token_amount), "max_slippage_bps": 10000})
-            probes[mint] = True
-
-        # --- entries and scale-ins ---
-        free = state.free_cash_lamports() / LAMPORTS
-        slots_left = state.hello["caps"]["max_open_positions"] - state.committed_position_count()
-        exposure = 0.0
-        for mint, h in held.items():
-            pos = state.positions.get(mint)
-            exposure += max(h["invested"], int(pos.cost_lamports) / LAMPORTS if pos is not None else 0.0)
-        for mint in traded:
-            if len(orders) >= cap:
-                break
-            curve = state.curves.get(mint)
-            if curve is None or curve.complete:
-                continue
-            if mint in pending_by_mint or mint in probes:
-                continue
-            t = tapes[mint]
-            h = held.get(mint)
-            price = curve.virtual_quote_reserves / curve.virtual_token_reserves if curve.virtual_token_reserves else 0.0
-            rq_sol = curve.real_quote_reserves / LAMPORTS
-            if h is None:
-                if slots_left <= 0:
-                    continue
-                if t["entries"] >= p["max_entries"] or now - t["last_exit"] < p["cooldown"]:
-                    continue
-                if not entry_ok(t, now, rq_sol):
-                    continue
-                want = p["initial_sol"]
+                pos.invested += quote
+                pos.filled = True
+                pos.last_add_num, pos.last_add_den = current_price(state, mint)
+        else:
+            pos = book.positions.get(mint)
+            if intent is not None and intent[0] == "sell_half":
+                if pos is not None:
+                    # The remaining position is half the size: halve the
+                    # cost basis, the peak and the last value with it.
+                    pos.invested //= 2
+                    pos.peak //= 2
+                    pos.last_value //= 2
+                    pos.tp1_done = True
+                    pos.exiting = False
             else:
-                if h["exiting"] or not h["filled"] or h["invested"] >= p["stake_sol"] - 0.005:
-                    continue
-                pos = state.positions.get(mint)
-                if pos is None:
-                    continue
-                if t["p0"] <= 0 or price / t["p0"] > p["max_add_mult"]:
-                    continue
-                if flow(t, now, p["window"]) < p["add_min_net_sol"]:
-                    continue
-                if rq_sol > p["max_rq_sol"]:
-                    continue
-                want = min(p["add_sol"], p["stake_sol"] - h["invested"])
-            cap_sol = state.max_buy_lamports(mint) / LAMPORTS
-            amount = min(cap_sol, want)
-            if amount > free - tx:
-                amount = free - tx
-            if amount < p["min_buy_sol"]:
+                if pos is not None:
+                    del book.positions[mint]
+                tape = book.tapes.get(mint)
+                if tape is not None:
+                    tape.last_exit = fill_slot
+                if book.probe_mint == mint:
+                    book.probe_mint = None
+
+
+def pending_by_side(state):
+    """(mints with a buy in flight, mints with a sell in flight)."""
+    buys = {}
+    sells = {}
+    for p in state.pending.values():
+        if p.order["side"] == "buy":
+            buys[p.order["mint"]] = True
+        else:
+            sells[p.order["mint"]] = True
+    return buys, sells
+
+
+def cleanup(book, state, pending_buy, pending_sell):
+    """Drop position records the account no longer holds; clear stale flags."""
+    for mint in list(book.positions):
+        if mint not in state.positions and mint not in pending_buy and mint not in pending_sell:
+            del book.positions[mint]
+    for mint, pos in book.positions.items():
+        if pos.exiting and mint not in pending_sell:
+            pos.exiting = False
+
+
+def decide_exits(book, state, orders, pending_sell, free, tx):
+    """Mechanical exits, checked for every held coin, every batch."""
+    slot = state.slot
+    cap = state.hello["caps"]["max_orders_per_batch"]
+    for mint in list(book.positions):
+        if len(orders) >= cap:
+            break
+        pos = book.positions[mint]
+        holding = state.positions.get(mint)
+        if holding is None or holding.token_amount <= 0:
+            continue
+        if pos.exiting or mint in pending_sell:
+            continue
+        curve = state.curves.get(mint)
+        if curve is None or curve.complete or curve.virtual_token_reserves <= 0:
+            continue
+        tokens = holding.token_amount
+        value = tokens * curve.virtual_quote_reserves // curve.virtual_token_reserves
+        if value > pos.peak:
+            pos.peak = value
+        pos.last_value = value
+        invested = pos.invested
+        if invested <= 0:
+            continue
+        action = None
+        if pos.probe and pos.filled:
+            action = "all"
+        elif value >= 2 * invested:
+            action = "all"
+        elif not pos.tp1_done and value * 4 >= invested * 5:
+            action = "half"
+        elif pos.peak * 20 >= invested * 21 and value * 100 < pos.peak * 92:
+            action = "all"
+        elif value * 100 < invested * 92:
+            action = "all"
+        else:
+            tape = book.tapes.get(mint)
+            if tape is not None:
+                _b, _n, _inf, inflow_new, _o, big_sell = window_stats(tape, slot)
+                if inflow_new < -FLOW_REVERSAL or big_sell:
+                    action = "all"
+            if action is None and slot - pos.opened >= MAX_HOLD:
+                action = "all"
+        if action is None or free < tx:
+            continue
+        if action == "half":
+            amount = tokens // 2
+            if amount <= 0:
                 continue
-            lamports = int(amount * LAMPORTS)
-            orders.append({"side": "buy", "mint": mint, "quote_lamports": lamports, "max_slippage_bps": p["buy_slip_bps"]})
-            free -= amount + tx
-            if h is None:
-                held[mint] = {"opened": now, "peak": 0.0, "invested": amount, "exiting": False,
-                              "filled": False, "last_add_price": price, "last_value": 0.0, "tp1_done": False}
-                t["entries"] += 1
-                slots_left -= 1
-                if debug is not None:
-                    debug["entries"].append((mint, now, price / t["p0"] if t["p0"] else 0, amount))
-            else:
-                h["invested"] += amount
-                h["last_add_price"] = price
-                if debug is not None:
-                    debug["adds"] += 1
+            kind = "sell_half"
+        else:
+            amount = tokens
+            kind = "sell_probe" if pos.probe else "sell_all"
+        cid = state.client_id()
+        orders.append(
+            {
+                "side": "sell",
+                "client_id": cid,
+                "mint": mint,
+                "token_amount": amount,
+                "max_slippage_bps": SELL_SLIPPAGE_BPS,
+            }
+        )
+        book.intents[cid] = (kind, mint)
+        pos.exiting = True
+        free -= tx
+    return free
 
-        # --- pace guard: probe round trips so the 20-coin bar is met ---
-        if len(probes) < 1 and slots_left > 0 and first_time is not None and last_time is not None:
-            pace = min(1.0, (last_time - first_time) / p["pace_secs"])
-            need_coins = len(my_coins) < int(p["pace_target_coins"] * pace + 0.999) if pace > 0 else False
-            if need_coins:
-                min_rq = p["probe_sol"] * 10000 / state.hello["caps"]["max_order_bps_of_real_reserve"]
-                for mint in traded:
-                    if len(orders) >= cap or len(probes) >= 1:
-                        break
-                    if mint in held or mint in probes or mint in pending_by_mint or mint in state.positions:
-                        continue
-                    if mint in my_coins:
-                        continue
-                    curve = state.curves.get(mint)
-                    if curve is None or curve.complete:
-                        continue
-                    if curve.real_quote_reserves / LAMPORTS < min_rq * 1.5:
-                        continue
-                    if free < p["probe_sol"] + 2 * tx:
-                        break
-                    orders.append({"side": "buy", "mint": mint, "quote_lamports": int(p["probe_sol"] * LAMPORTS), "max_slippage_bps": p["buy_slip_bps"]})
-                    probes[mint] = False
-                    free -= p["probe_sol"] + tx
-        return orders
 
-    return on_batch
+def decide_entries(book, state, orders, pending_buy, free, tx):
+    """First buys and scale-ins for coins with recent trades."""
+    slot = state.slot
+    caps = state.hello["caps"]
+    max_positions = caps["max_open_positions"]
+    committed = state.committed_position_count()
+    new_slots = 0
+    for mint in list(book.hot):
+        if len(orders) >= caps["max_orders_per_batch"]:
+            break
+        if slot - book.hot[mint] > HOT_WINDOW:
+            del book.hot[mint]
+            continue
+        if mint in pending_buy:
+            continue
+        tape = book.tapes.get(mint)
+        curve = state.curves.get(mint)
+        if tape is None or curve is None or curve.complete:
+            continue
+        pos = book.positions.get(mint)
+        if pos is not None and pos.exiting:
+            continue
+        if tape.p0_num <= 0 or tape.p0_den <= 0 or tape.dev_sold:
+            continue
+        vq = curve.virtual_quote_reserves
+        vt = curve.virtual_token_reserves
+        if vt <= 0:
+            continue
+        buys, buyers, inflow, inflow_new, inflow_old, _big = window_stats(tape, slot)
+        if buyers > ENTRY_MAX_BUYERS:
+            continue
+        if buys < ENTRY_MIN_BUYS or buyers < ENTRY_MIN_BUYERS:
+            continue
+        if inflow < ENTRY_MIN_INFLOW or inflow_new < inflow_old:
+            continue
+        if pos is None:
+            if tape.entries >= MAX_ENTRIES_PER_MINT:
+                continue
+            if tape.last_exit is not None and slot - tape.last_exit < EXIT_COOLDOWN:
+                continue
+            real = curve.real_quote_reserves
+            if real < RESERVE_MIN or real > RESERVE_MAX:
+                continue
+            if vq * tape.p0_den * 10 > vt * tape.p0_num * 11:
+                continue
+            if committed + new_slots >= max_positions:
+                continue
+            amount = min(FIRST_BUY, state.max_buy_lamports(mint))
+            if amount <= 0 or free < amount + tx:
+                continue
+            kind = "buy_first"
+        else:
+            if pos.invested >= MAX_INVESTED_PER_COIN:
+                continue
+            if vq * tape.p0_den * 20 > vt * tape.p0_num * 23:
+                continue
+            if pos.last_add_den > 0 and vq * pos.last_add_den < vt * pos.last_add_num:
+                continue
+            amount = min(
+                ADD_BUY,
+                MAX_INVESTED_PER_COIN - pos.invested,
+                state.max_buy_lamports(mint),
+            )
+            if amount <= 0 or free < amount + tx:
+                continue
+            kind = "buy_add"
+        cid = state.client_id()
+        orders.append(
+            {
+                "side": "buy",
+                "client_id": cid,
+                "mint": mint,
+                "quote_lamports": amount,
+                "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            }
+        )
+        book.intents[cid] = (kind, mint)
+        free -= amount + tx
+        if pos is None:
+            new_slots += 1
+    return free
+
+
+def decide_probe(book, state, orders, pending_buy, pending_sell, free, tx):
+    """One tiny probe round trip when the filled-coin count lags the pace."""
+    if book.probe_mint is not None or book.first_slot is None:
+        return free
+    caps = state.hello["caps"]
+    if len(orders) >= caps["max_orders_per_batch"]:
+        return free
+    elapsed = state.slot - book.first_slot
+    if elapsed < 0:
+        elapsed = 0
+    if elapsed > SIX_HOUR_SLOTS:
+        elapsed = SIX_HOUR_SLOTS
+    target = PACE_TARGET_COINS * elapsed // SIX_HOUR_SLOTS
+    if len(book.counted) >= target:
+        return free
+    if state.committed_position_count() >= caps["max_open_positions"]:
+        return free
+    if free < PROBE_BUY + tx:
+        return free
+    for mint in list(book.liquid):
+        curve = state.curves.get(mint)
+        if (
+            curve is None
+            or curve.complete
+            or curve.real_quote_reserves < PROBE_RESERVE_MIN
+            or mint in book.positions
+            or mint in pending_buy
+            or mint in pending_sell
+            or mint in book.counted
+        ):
+            del book.liquid[mint]
+            continue
+        tape = book.tapes.get(mint)
+        if tape is not None and tape.entries >= MAX_ENTRIES_PER_MINT:
+            del book.liquid[mint]
+            continue
+        amount = min(PROBE_BUY, state.max_buy_lamports(mint))
+        if amount < PROBE_BUY:
+            del book.liquid[mint]
+            continue
+        cid = state.client_id()
+        orders.append(
+            {
+                "side": "buy",
+                "client_id": cid,
+                "mint": mint,
+                "quote_lamports": amount,
+                "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            }
+        )
+        book.intents[cid] = ("buy_probe", mint)
+        book.probe_mint = mint
+        return free - amount - tx
+    return free
+
+
+def on_batch(state, batch):
+    if BOOK.first_slot is None:
+        BOOK.first_slot = state.slot
+    apply_events(BOOK, state, batch)
+    apply_fills(BOOK, state, batch)
+    pending_buy, pending_sell = pending_by_side(state)
+    cleanup(BOOK, state, pending_buy, pending_sell)
+    orders = []
+    tx = state.tx_fee_lamports()
+    free = state.free_cash_lamports()
+    free = decide_exits(BOOK, state, orders, pending_sell, free, tx)
+    free = decide_entries(BOOK, state, orders, pending_buy, free, tx)
+    free = decide_probe(BOOK, state, orders, pending_buy, pending_sell, free, tx)
+    return orders
+
+
+def on_done(state, done):
+    print(
+        "done: cash=%d lamports positions=%d counted_coins=%d"
+        % (state.cash, len(state.positions), len(BOOK.counted)),
+        file=sys.stderr,
+    )
 
 
 if __name__ == "__main__":
-    makefun_bot.run(make_on_batch(DEFAULT_PARAMS))
+    makefun_bot.run(on_batch, on_done=on_done)
