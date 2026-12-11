@@ -9,26 +9,28 @@ near 1.0x. This bot buys small and early into accelerating inflow, adds
 while the inflow keeps coming and the price stays low, and exits on fixed
 mechanical rules instead of holding and hoping.
 
-Entry (checked on every batch, only for coins with a trade in the last 40
-slots): real quote reserves 0.3-40 SOL, current price at most 1.10x the
+Entry (checked on every batch, only for coins with an event in this
+batch): real quote reserves 0.3-40 SOL, current price at most 1.10x the
 create price, at least 3 buys from at least 2 distinct buyers with net
 inflow of at least 0.1 SOL over the last 30 slots and accelerating (the
 newer half of the window brought in at least as much as the older half),
-the creator has never sold, and no more than 15 distinct buyers in the
-window. First buy 0.08 SOL (capped at 1% of real reserves per batch by the
+the creator has never sold, and no more than 15 distinct buyers over the
+coin's lifetime. First buy 0.08 SOL (capped at 1% of real reserves per batch by the
 harness), then scale-in buys of 0.04 SOL while inflow continues and the
 price stays at or below 1.15x, up to 0.24 SOL per coin, never adding below
 the price of the last add. At most 2 entries per mint, with a 150-slot
 cooldown after an exit. Buy slippage 1500 bps.
 
 Exits (checked every batch, sells first so a position never sits through a
-batch unprotected): sell half at +25% (value >= cost * 1.25), sell all at
-+100%, an 8% trailing stop once the position is +5% up, an 8% stop-loss,
-sell all on flow reversal (net flow under -0.3 SOL over the last 15 slots)
-or a single sell of 2 SOL or more, and a hard 1800-slot max hold. Sell
-slippage 10000 bps. After a half sale the tracked peak, invested cost and
-last value are all halved, so the trailing stop measures the remaining
-position instead of firing on the sale itself.
+batch unprotected): all exit comparisons use the NET sale value -- what a
+sell actually returns after the 1.25% curve fee and the tx fee. Sell half
+at +25% (net value >= cost * 1.25), sell all at +100%, an 8% trailing stop
+once the position is +5% up, an 8% stop-loss, sell all on flow reversal
+(net flow under -0.3 SOL over the last 15 slots) or a single sell of 2 SOL
+or more, and a hard 1800-slot max hold. Sell slippage 10000 bps. After a
+half sale the tracked peak, invested cost and last value are all halved, so
+the trailing stop measures the remaining position instead of firing on the
+sale itself.
 
 Pace guard (the 20-coin minimum bar): if the coins the bot has filled lag
 25 coins scaled by the elapsed share of the 6-hour window, it opens a tiny
@@ -86,6 +88,8 @@ MAX_HOLD = 1800                   # slots
 FLOW_WINDOW = 15                  # slots for the reversal check
 FLOW_REVERSAL = 300_000_000       # -0.3 SOL net flow over FLOW_WINDOW
 BIG_SELL = 2_000_000_000          # 2 SOL in one sell
+CURVE_FEE_NUM = 9875              # keep 98.75% after the 1.25% curve fee
+CURVE_FEE_DEN = 10000
 
 # --- tape and pace ---
 TAPE_KEEP = 310                   # max(ENTRY_WINDOW, 300) + 10 slots
@@ -383,7 +387,12 @@ def decide_exits(book, state, orders, pending_sell, free, tx):
         if curve is None or curve.complete or curve.virtual_token_reserves <= 0:
             continue
         tokens = holding.token_amount
-        value = tokens * curve.virtual_quote_reserves // curve.virtual_token_reserves
+        # Net sale value: what a sell actually returns -- tokens sold
+        # against the curve (vt + tokens in the denominator), less the
+        # 1.25% curve fee and the tx fee. Gross value overstates every
+        # exit trigger and lets losers run past their stops.
+        value = tokens * curve.virtual_quote_reserves // (curve.virtual_token_reserves + tokens)
+        value = value * CURVE_FEE_NUM // CURVE_FEE_DEN - tx
         if value > pos.peak:
             pos.peak = value
         pos.last_value = value
@@ -435,19 +444,16 @@ def decide_exits(book, state, orders, pending_sell, free, tx):
     return free
 
 
-def decide_entries(book, state, orders, pending_buy, free, tx):
-    """First buys and scale-ins for coins with recent trades."""
+def decide_entries(book, state, orders, pending_buy, free, tx, traded):
+    """First buys and scale-ins, only for coins with an event in this batch."""
     slot = state.slot
     caps = state.hello["caps"]
     max_positions = caps["max_open_positions"]
     committed = state.committed_position_count()
     new_slots = 0
-    for mint in list(book.hot):
+    for mint in traded:
         if len(orders) >= caps["max_orders_per_batch"]:
             break
-        if slot - book.hot[mint] > HOT_WINDOW:
-            del book.hot[mint]
-            continue
         if mint in pending_buy:
             continue
         tape = book.tapes.get(mint)
@@ -464,7 +470,10 @@ def decide_entries(book, state, orders, pending_buy, free, tx):
         if vt <= 0:
             continue
         buys, buyers, inflow, inflow_new, inflow_old, _big = window_stats(tape, slot)
-        if buyers > ENTRY_MAX_BUYERS:
+        # Lifetime buyer cap: the tape accumulates every buyer since
+        # create; a window-only count lets a bundled launch keep
+        # qualifying batch after batch as early buyers age out.
+        if len(tape.buyers) > ENTRY_MAX_BUYERS:
             continue
         if buys < ENTRY_MIN_BUYS or buyers < ENTRY_MIN_BUYERS:
             continue
@@ -585,7 +594,17 @@ def on_batch(state, batch):
     tx = state.tx_fee_lamports()
     free = state.free_cash_lamports()
     free = decide_exits(BOOK, state, orders, pending_sell, free, tx)
-    free = decide_entries(BOOK, state, orders, pending_buy, free, tx)
+    # Only coins with an event in this batch are considered for entries
+    # or scale-ins; scanning every recently-hot coin re-enters coins
+    # whose burst already passed.
+    traded = []
+    traded_seen = {}
+    for e in batch["events"]:
+        mint = e.get("mint")
+        if isinstance(mint, str) and mint not in traded_seen:
+            traded_seen[mint] = True
+            traded.append(mint)
+    free = decide_entries(BOOK, state, orders, pending_buy, free, tx, traded)
     free = decide_probe(BOOK, state, orders, pending_buy, pending_sell, free, tx)
     return orders
 
