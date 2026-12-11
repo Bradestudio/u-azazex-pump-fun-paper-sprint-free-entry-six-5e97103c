@@ -1,4 +1,4 @@
-"""Pump.fun Paper Sprint bot v4: early scale-in, no half-take, trail-only exit.
+"""Pump.fun Paper Sprint bot v4: early scale-in, bigger scale-ins, control exits.
 
 Design (from our own dev-window revisions, not copied from any prior bot):
 - A pump.fun coin's price multiple over its create price is ~(1 + net_inflow/30)^2
@@ -6,14 +6,19 @@ Design (from our own dev-window revisions, not copied from any prior bot):
   So buying EARLY, near 1.0x, caps the downside to fees while keeping 2-15x upside.
 - The harness caps each buy at 1% of real quote reserves, so size is built by
   scaling in as real reserves grow, while the price is still low.
-- DIAGNOSED (round 7, ac241ad8, dev -0.0145 SOL): 3 coins made 68% of the gains,
-  yet the +25% half-take sold half of every runner early and each half-sell paid
-  an extra tx fee + curve fee. Total fees were 0.0392 SOL against a gross edge of
-  only ~+0.025 SOL, so fee drag -- not entries -- was the main leak.
-- REVISION v4: no half-take at all (hold the full position for the trailing stop
-  / +100% exit), fewer but bigger scale-ins (0.08 + 0.04s to 0.24 SOL per coin,
-  so fewer tx fees per SOL deployed), tighter trail (6%) to bank runners before
-  they retrace, shorter max hold (1200 slots) to recycle dead slots faster.
+- DIAGNOSED (round 7, ac241ad8, dev -0.0145 SOL on the old kit): 3 coins made
+  68% of the gains, yet the +25% half-take sold half of every runner early and
+  each half-sell paid an extra tx fee + curve fee. Total fees were 0.0392 SOL
+  against a gross edge of only ~+0.025 SOL, so fee drag -- not entries -- was
+  the main leak.
+- REVISION TESTED AND REFUTED on this kit's dev window: removing the half-take
+  (tp1 = 0, 6% trail) scored -0.0190 SOL, clearly worse than the control
+  (-0.0067 SOL); a 15% half-take also lost (-0.0164 SOL). The +25% half-take
+  banks real gains before the burst retraces, so it STAYS.
+- REVISION KEPT: fewer but bigger scale-ins (0.08 + 0.04s to 0.24 SOL per coin,
+  so fewer tx fees per SOL deployed) with the control exits: -0.0065 SOL, the
+  best of the sweep (control -0.0067, bigger 0.10/0.30 stakes identical --
+  the 1%-of-reserves cap binds, not the stake params).
 - NOT tried again: momentum confirmation (round 6 v3: -0.18 SOL; kit pilot
   momentum: -9.39 SOL) -- waiting for confirmation buys the top of the burst.
 """
@@ -44,14 +49,14 @@ DEFAULT_PARAMS = {
     "add_min_net_sol": 0.05,  # net inflow still required to add
     "buy_slip_bps": 1500,
     "stop_loss": 0.08,   # sell all if value < cost*(1-stop_loss)
-    "tp1": 0.0,          # v4: NO half-take (0 = disabled) -- trail captures runners
+    "tp1": 0.25,         # sell half at cost*(1+tp1) -- kept: sweep showed removing it loses
     "tp2": 1.00,         # sell all at cost*(1+tp2)
-    "trail": 0.06,       # sell all if value < peak*(1-trail)
+    "trail": 0.08,       # sell all if value < peak*(1-trail)
     "trail_arm": 0.05,   # arm trailing once value >= cost*(1+trail_arm)
     "fade_window": 15,   # flow-reversal window (slots)
     "fade_net_sol": -0.3,  # sell all if net flow over fade_window below this
     "big_sell_sol": 2.0,  # single sell >= this triggers exit
-    "max_hold": 1200,    # slots (~4-5 min)
+    "max_hold": 1800,    # slots (~6-7 min)
     "cooldown": 150,
     "max_entries": 2,
     "pace_target_coins": 25,

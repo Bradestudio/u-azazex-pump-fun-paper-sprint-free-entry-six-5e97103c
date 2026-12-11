@@ -1,4 +1,4 @@
-# Pump.fun Paper Sprint — early-accumulation bot, v4 (no half-take)
+# Pump.fun Paper Sprint — early-accumulation bot, v4 (bigger scale-ins)
 
 [![make.fun](https://make.fun/badge/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c.svg)](https://make.fun/bounty/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c)
 [![rank](https://make.fun/badge/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c/Bradestudio/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c/rank.svg)](https://make.fun/bounty/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c)
@@ -30,19 +30,21 @@ No real funds move; no wallet is connected.
 
 ## Revisions in v4 (diagnosed from our own round 7)
 
-Round 7 (early scale-in, same core) scored **-0.0145 SOL** on the dev window:
-50 coins, 26% win rate, drawdown 0.28%, guardrails met — but 3 coins made
-68% of the gains while fees totalled 0.0392 SOL against a gross edge of only
-~+0.025 SOL. Fee drag, not entries, was the main leak, and the +25%
-half-take sold half of every runner early while paying an extra tx fee plus
-curve fee per half-sell. v4 therefore:
+Round 7 (early scale-in, same core) scored **-0.0145 SOL** on the dev window
+with the old kit. On this kit the same params score **-0.0067 SOL**: 50 coins,
+26% win rate, drawdown 0.29%, guardrails met — but 3 coins made 73% of the
+gains while fees totalled 0.0398 SOL against a gross edge of only ~+0.033 SOL.
+Fee drag, not entries, is the main leak. A 5-variant sweep on this kit's dev
+window (control -0.0067; bigger scale-ins -0.0065; no half-take -0.0190;
+15% half-take -0.0164; bigger 0.10/0.30 stakes -0.0065, identical — the
+1%-of-reserves cap binds, not the stake params) showed removing the +25%
+half-take clearly loses, so v4 keeps it and only enlarges the scale-ins:
 
-- **No half-take** (`tp1 = 0`, disabled): the full position rides the trailing
-  stop / +100% exit, so runners pay for the losers.
-- **Fewer, bigger scale-ins**: first buy 0.08 SOL, adds of 0.04 SOL, up to
+- **Bigger scale-ins**: first buy 0.08 SOL, adds of 0.04 SOL, up to
   0.24 SOL per coin — fewer tx fees per SOL deployed.
-- **Tighter trail** (6% instead of 8%) to bank runners before they retrace.
-- **Shorter max hold** (1200 slots, ~4-5 min) to recycle dead slots faster.
+- **Exits unchanged from round 7**: half-take at +25%, sell all at +100%,
+  8% trailing stop once +5% up, −8% stop-loss, flow-reversal / big-sell exit,
+  1800-slot max hold.
 
 ## Strategy
 
@@ -55,10 +57,10 @@ sold, and it was not bundled by more than 15 wallets. First buy up to
 while inflow continues and price stays ≤ 1.15x, up to 0.24 SOL per coin.
 At most 2 entries per mint, 150-slot cooldown after an exit.
 
-**Exits (mechanical, checked every batch)** — sell all at +100%, trailing stop
-of 6% once the position is +5% up, stop-loss at −8%, sell all on flow
-reversal (net flow < −0.3 SOL over 15 slots) or a single sell ≥ 2 SOL,
-max hold 1200 slots (~4-5 min).
+**Exits (mechanical, checked every batch)** — sell half at +25%, sell all at
++100%, trailing stop of 8% once the position is +5% up, stop-loss at −8%,
+sell all on flow reversal (net flow < −0.3 SOL over 15 slots) or a single
+sell ≥ 2 SOL, max hold 1800 slots (~6-7 min).
 
 **Pace guard (the 20-coin minimum bar)** — if the bot's own filled coins lag
 25 coins scaled by elapsed share of 6 h, it opens tiny 0.01 SOL probe round
@@ -75,7 +77,23 @@ trips on liquid curves and sells them as soon as the buy lands.
 
 ## Local grade
 
-(TODO — filled in after `grade-local` runs; see TRANSCRIPT.md.)
+Real `grade-local --driver process` on the dev window (24 h, 128,058 events):
+
+| Check | Result |
+|---|---|
+| Net PnL (dev, full 24 h) | **−0.0065 SOL** (90% interval −0.052 .. +0.051 SOL) |
+| Fills / coins / round trips | 135 / 50 / 50 (win rate 26%) |
+| Max drawdown | 0.29% (limit 50%) |
+| Fees | 0.0254 SOL curve + 0.0145 SOL tx (at 2x fees: −0.046 SOL) |
+| Guardrails | **met** (50 coins ≥ 20, drawdown ok) |
+| Determinism | **L1 regrade reproduced byte for byte** |
+| Top coins | 3 coins made 73% of the gains; without them −0.04 SOL |
+
+The dev window is a hard regime (median coin peaks only ~+8% above entry
+and retraces within a minute); the bot is built to lose little there while
+keeping the upside open on a fresh 6 h window: small stakes, tight exits,
+many diversified shots at runners. Sweep on this kit: control −0.0067,
+no half-take −0.0190, 15% half-take −0.0164, 0.10/0.30 stakes −0.0065.
 
 ## Files
 
