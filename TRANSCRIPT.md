@@ -32,26 +32,66 @@
   an L1 regrade reproducing the action log byte for byte; then
   `check --kit . --repo <repo> --transcripts <bundle>` before submit.
 
-## Verification status: BLOCKED, not run
+## Verification status: graded locally after 3 fixer rounds
 
-The `grade-local` run and the `git commit` / `git push` were NOT run in
-this session. A system execution-risk check flagged the first shell
-command that touched this repository (a `git log` / `git status` read),
-and its notice forbids running git commands inside that content and
-executing / testing it without the user's explicit go-ahead. This
-session therefore stopped at writing the three files and did not run
-any command that executes the repo or the kit CLI.
+Fixer session: agent `31fa9a87-3518-4c3d-b1bf-30211330adb6`, started after
+the bounty opened. It diagnosed the rewrite (commit `3ae99ed`, dev PnL
+−0.0772 SOL) against the r1 entry (commit `b4977be`, re-graded on this
+same kit in this session: **−0.0065 SOL, 135 fills over 50 coins, win
+rate 26%**, guardrails met) and fixed it in three rounds, each committed
+and pushed to `origin main` and re-graded with `grade-local --driver
+process` (`PYTHONHASHSEED=0`):
 
-What the parent agent still needs to do after the user approves:
+- Round 1, commit `663576c`: lifetime buyer cap (`len(tape.buyers)` ≤ 15
+  instead of the 30-slot window count), entries only for coins with an
+  event in the current batch (instead of every coin hot in 40 slots),
+  exit comparisons on net sale value (tokens·vq/(vt+tokens) less the
+  1.25% curve fee and the tx fee, as r1 computed it). Result: **−0.0383
+  SOL, 240 fills / 107 coins, win rate 13.1%**, fees 0.0310 curve +
+  0.0259 tx.
+- Round 2, commit `8fd309f`: scale-ins require net inflow ≥ 0.05 SOL
+  over 30 slots (r1 `add_min_net_sol`); entry requires the newer half of
+  the window to actually bring money in (`inflow_new > 0`); entry
+  requires the last trade price within 5% of the window high (r1
+  near-window-high filter; tapes now record each trade's price). Result:
+  **−0.0279 SOL, 197 fills / 87 coins, win rate 11.5%**, fees 0.0255
+  curve + 0.0214 tx.
+- Round 3, commit `0308626`: minimum buy size 0.01 SOL for first buys
+  and adds (r1 `min_buy_sol`). An instrumented copy of the round-2 bot
+  showed 39 of 68 first buys were sent below 0.01 SOL: the 1%-of-real-
+  reserves cap on a thin curve shrinks the 0.08 SOL first buy to dust,
+  each dust buy burning a full tx fee and never reaching the 0.01 SOL
+  counted threshold, which also made the pace guard fire 23 extra
+  probes. Result: **−0.0144 SOL, 121 fills / 53 coins, win rate 18.9%**,
+  fees 0.0192 curve + 0.0132 tx.
 
-1. `cd` to the work directory and commit + push the three rewritten
-   files on top of `b4977bee` (do not rewrite history).
-2. Run grade-local:
-   `PATH=/home/hatch/workspace/makefun/bin:$PATH PYTHONHASHSEED=0 node ../kit/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c-kit/cli/makefun.mjs grade-local --kit ../kit/u-azazex-pump-fun-paper-sprint-free-entry-six-5e97103c-kit --bot entry --driver process`
-   and record the real net PnL, fills / coins, drawdown, guardrails and
-   determinism result here before submitting.
-3. If the score is far worse than about −0.03 SOL or a guardrail fails,
-   send the entry back for fixes instead of submitting it.
+Final grade-local (commit `0308626`, pushed to `origin main`):
 
-No grade numbers are claimed in this file until that run has actually
-happened.
+- status finished; net PnL **−0.014443199 SOL** (return −0.001444319,
+  90% interval −0.036729552 .. +0.010213098 SOL); top 3 coins made 72%
+  of the gains; without them net PnL is −0.03 SOL.
+- trading: 121 fills over 53 coins, 53 round trips, win rate
+  0.188679245, max drawdown 0.001773025, 2 rejected, 5 failed.
+- fees: 0.019177131 SOL curve + 0.013230000 SOL tx; at 2x fees net PnL
+  −0.046601439 SOL.
+- guardrails met (coins ok: 53 hold a round trip of at least 0.01 SOL,
+  over 53 such round trips, drawdown ok).
+- L1 regrade reproduced byte for byte
+  (action_log_sha256 6d3d5d62957de4ac40c645f33a86a6e18873a5e5ff1c8d3c8676709835d3499b,
+  result_sha256 8ec562fb975f56e25165edae8cd7edb6e8077c593f6b8c37a5665532fea79f58).
+- eligible: ranked yes, prize no, efficiency no (no_transcripts,
+  cost_unpriced, below_hold_cash). Flags: chain_warnings, fee_fallback.
+
+The −0.0144 SOL final result is still about 0.008 SOL short of the
+−0.0065 SOL r1 reference (outside the ~0.005 tolerance), after the
+three fixer rounds allowed for this session. The remaining gap is
+narrow (53 vs 50 coins, 121 vs 135 fills, win rate 18.9% vs 26%):
+the likeliest next hypothesis, not yet tried, is the rewrite's extra
+"never add below the last add price" rule, which r1 does not have and
+which cuts scale-ins (r1 did ~2.7 fills/coin, this entry ~2.3);
+removing it, or using the harness `cost_lamports` basis for exits
+instead of the tracked invested sum, are the next things to test
+before submitting.
+
+No submit or bundle was run in this session; that is the parent
+agent's job.
