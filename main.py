@@ -20,8 +20,10 @@ buyers over the coin's lifetime. First buy 0.08 SOL (capped at 1% of real
 reserves per batch by the harness), then scale-in buys of 0.04 SOL while
 net inflow over the last 30 slots stays at or above 0.05 SOL and the
 price stays at or below 1.15x, up to 0.24 SOL per coin, never adding below
-the price of the last add. At most 2 entries per mint, with a 150-slot
-cooldown after an exit. Buy slippage 1500 bps.
+the price of the last add. No buy smaller than 0.01 SOL is ever sent: on a
+thin curve the 1%-of-reserves cap would otherwise produce dust buys that
+burn a full tx fee and never count toward the pace guard. At most 2 entries
+per mint, with a 150-slot cooldown after an exit. Buy slippage 1500 bps.
 
 Exits (checked every batch, sells first so a position never sits through a
 batch unprotected): all exit comparisons use the NET sale value -- what a
@@ -69,6 +71,11 @@ FIRST_BUY = 80_000_000            # 0.08 SOL
 ADD_BUY = 40_000_000              # 0.04 SOL
 MAX_INVESTED_PER_COIN = 240_000_000  # 0.24 SOL
 PROBE_BUY = 10_000_000            # 0.01 SOL
+MIN_BUY = 10_000_000              # 0.01 SOL; r1 min_buy_sol -- never send a
+                                  # buy smaller than this (a 1%-of-reserves
+                                  # cap on a thin curve would otherwise send
+                                  # dust buys that burn a full tx fee and never
+                                  # count toward the pace guard)
 BUY_SLIPPAGE_BPS = 1500
 SELL_SLIPPAGE_BPS = 10000
 
@@ -546,6 +553,10 @@ def decide_entries(book, state, orders, pending_buy, free, tx, traded):
             if amount <= 0 or free < amount + tx:
                 continue
             kind = "buy_add"
+        # Never send a dust buy: below 0.01 SOL the tx fee alone eats the
+        # position, and the fill never counts toward the pace guard.
+        if amount < MIN_BUY:
+            continue
         cid = state.client_id()
         orders.append(
             {
